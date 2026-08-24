@@ -1,0 +1,19 @@
+{
+  "grid_width": 20,
+  "grid_height": 12,
+  "zones": [
+    {"id": "aisle_1", "type": "aisle", "polygon": [[2,1],[2,10]], "capacity": 1, "width_class": "narrow"},
+    {"id": "aisle_2", "type": "aisle", "polygon": [[9,1],[9,10]], "capacity": 1, "width_class": "narrow"},
+    {"id": "aisle_3", "type": "aisle", "polygon": [[16,1],[16,10]], "capacity": 2, "width_class": "wide"},
+    {"id": "intersection_1", "type": "intersection", "polygon": [[9,5],[9,6],[10,5],[10,6]], "capacity": 1, "width_class": "narrow"},
+    {"id": "loading_dock", "type": "loading", "polygon": [[0,0],[2,0]], "capacity": 2, "width_class": "wide"},
+    {"id": "charging_station", "type": "charging", "polygon": [[18,10],[20,12]], "capacity": 2, "width_class": "wide"},
+    {"id": "human_zone", "type": "human_crossing", "polygon": [[5,6],[7,7]], "capacity": 3, "width_class": "wide"}
+  ],
+  "stations": {
+    "pickup_points": ["shelf_A", "shelf_B", "shelf_C", "shelf_D"],
+    "dropoff_points": ["packing_station", "loading_dock"],
+    "charging_points": ["charging_station"]
+  },
+  "obstruction_test_zone": "aisle_1"
+}

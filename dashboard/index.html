@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>NEXUS-Edge Live Fleet Dashboard</title>
+<style>
+  body { font-family: -apple-system, Segoe UI, sans-serif; background:#0f1117; color:#e6e6e6; margin:0; display:flex; }
+  #map { background:#161a23; border-right:1px solid #2a2f3a; }
+  #side { padding:16px; width:380px; overflow-y:auto; height:100vh; box-sizing:border-box; }
+  h2 { font-size:15px; color:#7dd3fc; margin:18px 0 8px; border-bottom:1px solid #2a2f3a; padding-bottom:4px;}
+  .robot-row, .token-row, .assign-row { font-size:12px; padding:6px 8px; margin-bottom:4px; background:#1c2130; border-radius:6px; }
+  .status-IDLE { color:#94a3b8; } .status-MOVING { color:#4ade80; } .status-WAITING_TOKEN { color:#fbbf24; }
+  .status-TASK_ACTIVE { color:#60a5fa; } .status-BLOCKED { color:#f87171; } .status-EMERGENCY_STOP { color:#ef4444; font-weight:bold;}
+  .leader-active { color:#4ade80; font-weight:bold; } .leader-standby { color:#64748b; }
+  small { color:#64748b; }
+</style>
+</head>
+<body>
+<canvas id="map" width="760" height="460"></canvas>
+<div id="side">
+  <h2>ROBOTS (live state, not scripted)</h2>
+  <div id="robots"></div>
+  <h2>ACTIVE TOKENS (right-of-way)</h2>
+  <div id="tokens"></div>
+  <h2>ZONE COORDINATOR LEADERSHIP</h2>
+  <div id="leaders"></div>
+  <h2>RECENT ASSIGNMENTS (digital twin decisions)</h2>
+  <div id="assigns"></div>
+</div>
+<script>
+const ws = new WebSocket(`ws://${location.host}/ws`);
+const canvas = document.getElementById('map');
+const ctx = canvas.getContext('2d');
+const SCALE = 36, OX = 20, OY = 20;
+
+const zones = [
+  {id:"aisle_1", x:2, y:1, w:0.6, h:9, color:"#2d3548"},
+  {id:"aisle_2", x:9, y:1, w:0.6, h:9, color:"#2d3548"},
+  {id:"aisle_3", x:16, y:1, w:0.6, h:9, color:"#2d3548"},
+  {id:"charging_station", x:18, y:10, w:2, h:2, color:"#3f2d1a"},
+  {id:"human_zone", x:5, y:6, w:2, h:1, color:"#3a1d2b"},
+];
+
+function drawMap(state) {
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  zones.forEach(z => {
+    ctx.fillStyle = z.color;
+    ctx.fillRect(OX+z.x*SCALE, OY+z.y*SCALE, z.w*SCALE, z.h*SCALE);
+    ctx.fillStyle = "#4b5563"; ctx.font="10px sans-serif";
+    ctx.fillText(z.id, OX+z.x*SCALE, OY+z.y*SCALE-4);
+  });
+  const heldZones = new Set((state.tokens||[]).map(t=>t.zone_id));
+  zones.forEach(z => {
+    if (heldZones.has(z.id)) {
+      ctx.strokeStyle = "#fbbf24"; ctx.lineWidth=2;
+      ctx.strokeRect(OX+z.x*SCALE, OY+z.y*SCALE, z.w*SCALE, z.h*SCALE);
+    }
+  });
+  const colors = {IDLE:"#94a3b8",MOVING:"#4ade80",WAITING_TOKEN:"#fbbf24",TASK_ACTIVE:"#60a5fa",BLOCKED:"#f87171",EMERGENCY_STOP:"#ef4444"};
+  Object.values(state.robots||{}).forEach(r=>{
+    const px = OX + r.x*SCALE, py = OY + r.y*SCALE;
+    ctx.fillStyle = colors[r.status] || "#fff";
+    ctx.beginPath(); ctx.arc(px,py,8,0,7); ctx.fill();
+    ctx.fillStyle = "#e6e6e6"; ctx.font="11px sans-serif";
+    ctx.fillText(`${r.robot_id} (${Math.round(r.battery_pct)}%)`, px+10, py+4);
+  });
+}
+
+function renderSide(state) {
+  document.getElementById('robots').innerHTML = Object.values(state.robots||{}).map(r=>
+    `<div class="robot-row">${r.robot_id} — <span class="status-${r.status}">${r.status}</span>
+     <br><small>battery ${r.battery_pct}% · task ${r.current_task||'-'} · zone ${r.current_zone||'-'}</small></div>`
+  ).join('') || '<small>waiting for robot agents to connect...</small>';
+
+  document.getElementById('tokens').innerHTML = (state.tokens||[]).map(t=>
+    `<div class="token-row">${t.zone_id} → held by <b>${t.holder_robot_id}</b>
+     <br><small>expires in ${Math.max(0, Math.round(t.expires_at - Date.now()/1000))}s</small></div>`
+  ).join('') || '<small>no zones currently locked</small>';
+
+  document.getElementById('leaders').innerHTML = (state.leaders||[]).map(l=>
+    `<div class="token-row"><span class="leader-active">${l.leader_id}</span> is leader of ${l.zone_group}
+     <br><small>lease renews every 2s — kill this process to test failover</small></div>`
+  ).join('') || '<small>no zone coordinator has registered yet</small>';
+
+  document.getElementById('assigns').innerHTML = (state.assignments||[]).map(a=>
+    `<div class="assign-row"><b>${a.task_id}</b> → ${a.robot_id}<br><small>${a.reason}</small></div>`
+  ).join('') || '<small>no tasks assigned yet</small>';
+}
+
+ws.onmessage = (evt) => {
+  const state = JSON.parse(evt.data);
+  drawMap(state);
+  renderSide(state);
+};
+</script>
+</body>
+</html>
