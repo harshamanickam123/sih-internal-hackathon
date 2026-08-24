@@ -2,7 +2,8 @@
 ### Edge-AI Based Distributed Fleet Coordination for Autonomous Mobile Robots (AMRs) in Smart Warehouses
 
 **Smart India Hackathon 2026 — Problem Statement SIH26123**
-**Team: cipherYantra**
+
+**TEAM: cipherYantra**
 
 [![Status](https://img.shields.io/badge/status-in--development-yellow)]()
 [![SIH](https://img.shields.io/badge/SIH-2026-orange)]()
