@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>NEXUS-Edge Live Fleet Dashboard</title>
+<style>
+  body { font-family: -apple-system, Segoe UI, sans-serif; background:#0f1117; color:#e6e6e6; margin:0; display:flex; }
+  #map { background:#161a23; border-right:1px solid #2a2f3a; cursor:pointer; }
+  #side { padding:16px; width:380px; overflow-y:auto; height:100vh; box-sizing:border-box; }
+  h2 { font-size:15px; color:#7dd3fc; margin:18px 0 8px; border-bottom:1px solid #2a2f3a; padding-bottom:4px;}
+  .robot-row, .token-row, .assign-row { font-size:12px; padding:6px 8px; margin-bottom:4px; background:#1c2130; border-radius:6px; cursor:pointer; }
+  .robot-row:hover { background:#242b40; }
+  .robot-row.selected { outline:1px solid #7dd3fc; background:#232c46; }
+  .status-IDLE { color:#94a3b8; } .status-MOVING { color:#4ade80; } .status-WAITING_TOKEN { color:#fbbf24; }
+  .status-TASK_ACTIVE { color:#60a5fa; } .status-BLOCKED { color:#f87171; } .status-EMERGENCY_STOP { color:#ef4444; font-weight:bold;}
+  .leader-active { color:#4ade80; font-weight:bold; } .leader-standby { color:#64748b; }
+  small { color:#64748b; }
+  #detailPanel { position:relative; }
+  #detailPanel .close-btn { position:absolute; top:-2px; right:2px; cursor:pointer; color:#94a3b8; font-size:14px; }
+  #detailPanel table { width:100%; border-collapse:collapse; font-size:12px; }
+  #detailPanel td { padding:3px 2px; border-bottom:1px solid #262c3d; }
+  #detailPanel td.k { color:#7dd3fc; width:44%; }
+  .empty-hint { font-size:12px; color:#64748b; padding:8px; }
+</style>
+</head>
+<body>
+<canvas id="map" width="760" height="460"></canvas>
+<div id="side">
+  <h2>ROBOT DETAILS <small>(click a robot on the map or in the list)</small></h2>
+  <div id="detailPanel"><div class="empty-hint">No robot selected yet — click any robot dot or row below.</div></div>
+
+  <h2>ROBOTS (live state, not scripted)</h2>
+  <div id="robots"></div>
+  <h2>ACTIVE TOKENS (right-of-way)</h2>
+  <div id="tokens"></div>
+  <h2>ZONE COORDINATOR LEADERSHIP</h2>
+  <div id="leaders"></div>
+  <h2>RECENT ASSIGNMENTS (digital twin decisions)</h2>
+  <div id="assigns"></div>
+</div>
+<script>
+const ws = new WebSocket(`ws://${location.host}/ws`);
+const canvas = document.getElementById('map');
+const ctx = canvas.getContext('2d');
+const SCALE = 36, OX = 20, OY = 20;
+
+let selectedRobotId = null;
+let lastState = { robots: {}, tokens: [], decisions: [], congestion: {}, tasks: [], metrics: {}, leaders: [] };
+let robotScreenPos = {}; // robot_id -> {px, py} for hit-testing clicks
+
+const zones = [
+  {id:"aisle_1", x:2, y:1, w:0.6, h:9, color:"#2d3548"},
+  {id:"aisle_2", x:9, y:1, w:0.6, h:9, color:"#2d3548"},
+  {id:"aisle_3", x:16, y:1, w:0.6, h:9, color:"#2d3548"},
+  {id:"charging_station", x:18, y:10, w:2, h:2, color:"#3f2d1a"},
+  {id:"human_zone", x:5, y:6, w:2, h:1, color:"#3a1d2b"},
+];
+
+function worldToScreen(x, y) {
+  return [OX + x * SCALE, OY + y * SCALE];
+}
+
+// Find the task (if any) actively assigned to a given robot, so we can draw
+// its source (pickup) and destination (dropoff) and show it in the detail panel.
+function taskForRobot(robotId) {
+  return (lastState.tasks || []).find(t =>
+    t.assigned_robot === robotId && (t.status === 'ASSIGNED' || t.status === 'IN_PROGRESS')
+  ) || null;
+}
+
+function drawMap(state) {
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  zones.forEach(z => {
+    ctx.fillStyle = z.color;
+    ctx.fillRect(OX+z.x*SCALE, OY+z.y*SCALE, z.w*SCALE, z.h*SCALE);
+    ctx.fillStyle = "#4b5563"; ctx.font="10px sans-serif";
+    ctx.fillText(z.id, OX+z.x*SCALE, OY+z.y*SCALE-4);
+  });
+  const heldZones = new Set((state.tokens||[]).map(t=>t.zone_id));
+  zones.forEach(z => {
+    if (heldZones.has(z.id)) {
+      ctx.strokeStyle = "#fbbf24"; ctx.lineWidth=2;
+      ctx.strokeRect(OX+z.x*SCALE, OY+z.y*SCALE, z.w*SCALE, z.h*SCALE);
+    }
+  });
+
+  // Source (pickup) / destination (dropoff) markers + route line for every
+  // robot currently working a task -- answers "where is this robot coming
+  // from and where is it going".
+  Object.values(state.robots||{}).forEach(r => {
+    const task = taskForRobot(r.robot_id);
+    if (!task || task.pickup_x == null || task.drop_x == null) return;
+    const [sx, sy] = worldToScreen(task.pickup_x, task.pickup_y);
+    const [dx, dy] = worldToScreen(task.drop_x, task.drop_y);
+
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = r.robot_id === selectedRobotId ? "#7dd3fc" : "#3a4256";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(dx, dy); ctx.stroke();
+    ctx.setLineDash([]);
+
+    // source = hollow green diamond
+    ctx.strokeStyle = "#4ade80"; ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy-5); ctx.lineTo(sx+5, sy); ctx.lineTo(sx, sy+5); ctx.lineTo(sx-5, sy); ctx.closePath();
+    ctx.stroke();
+
+    // destination = hollow red square
+    ctx.strokeStyle = "#f87171"; ctx.lineWidth = 1.5;
+    ctx.strokeRect(dx-4, dy-4, 8, 8);
+  });
+
+  const colors = {IDLE:"#94a3b8",MOVING:"#4ade80",WAITING_TOKEN:"#fbbf24",TASK_ACTIVE:"#60a5fa",BLOCKED:"#f87171",EMERGENCY_STOP:"#ef4444"};
+  robotScreenPos = {};
+  Object.values(state.robots||{}).forEach(r=>{
+    const [px, py] = worldToScreen(r.x, r.y);
+    robotScreenPos[r.robot_id] = {px, py};
+    const isSelected = r.robot_id === selectedRobotId;
+    if (isSelected) {
+      ctx.strokeStyle = "#7dd3fc"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(px,py,12,0,Math.PI*2); ctx.stroke();
+    }
+    ctx.fillStyle = colors[r.status] || "#fff";
+    ctx.beginPath(); ctx.arc(px,py,8,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle = "#e6e6e6"; ctx.font="11px sans-serif";
+    ctx.fillText(`${r.robot_id} (${Math.round(r.battery_pct)}%)`, px+10, py+4);
+  });
+}
+
+function fmt(v, digits=2) {
+  return (v === null || v === undefined) ? '—' : (typeof v === 'number' ? v.toFixed(digits) : v);
+}
+
+function renderDetailPanel() {
+  const panel = document.getElementById('detailPanel');
+  if (!selectedRobotId || !lastState.robots || !lastState.robots[selectedRobotId]) {
+    panel.innerHTML = '<div class="empty-hint">No robot selected yet — click any robot dot or row below.</div>';
+    return;
+  }
+  const r = lastState.robots[selectedRobotId];
+  const task = taskForRobot(selectedRobotId);
+  const heldToken = (lastState.tokens||[]).find(t => t.holder_robot_id === selectedRobotId);
+
+  let rows = [
+    ['Robot ID', r.robot_id],
+    ['Status', r.status],
+    ['Position (x, y)', `${fmt(r.x)}, ${fmt(r.y)}`],
+    ['Heading (rad)', fmt(r.theta)],
+    ['Battery', `${fmt(r.battery_pct, 1)}%`],
+    ['Current task', r.current_task || '— idle —'],
+    ['Current zone', r.current_zone || '—'],
+    ['Held token', heldToken ? `${heldToken.zone_id} (expires in ${Math.max(0, Math.round(heldToken.expires_at - Date.now()/1000))}s)` : '—'],
+    ['Online', r.online === false ? 'NO — offline' : 'yes'],
+  ];
+  if (task) {
+    rows.push(['Task source', `${task.pickup} (${fmt(task.pickup_x)}, ${fmt(task.pickup_y)})`]);
+    rows.push(['Task destination', `${task.dropoff} (${fmt(task.drop_x)}, ${fmt(task.drop_y)})`]);
+    rows.push(['Payload', `${fmt(task.payload_kg, 1)} kg`]);
+    rows.push(['Priority', task.priority]);
+    rows.push(['Assignment reason', task.assignment_reason || '—']);
+  }
+
+  panel.innerHTML = `
+    <span class="close-btn" onclick="selectRobot(null)">✕</span>
+    <table>${rows.map(([k,v]) => `<tr><td class="k">${k}</td><td>${v}</td></tr>`).join('')}</table>
+  `;
+}
+
+function selectRobot(id) {
+  selectedRobotId = id;
+  renderDetailPanel();
+  renderSide(lastState);
+  drawMap(lastState);
+}
+window.selectRobot = selectRobot;
+
+canvas.addEventListener('click', (evt) => {
+  const rect = canvas.getBoundingClientRect();
+  const clickX = evt.clientX - rect.left;
+  const clickY = evt.clientY - rect.top;
+  let closest = null, closestDist = Infinity;
+  for (const [id, pos] of Object.entries(robotScreenPos)) {
+    const d = Math.hypot(pos.px - clickX, pos.py - clickY);
+    if (d < closestDist) { closestDist = d; closest = id; }
+  }
+  // 14px hit radius around each 8px robot dot
+  if (closest && closestDist <= 14) {
+    selectRobot(closest);
+  }
+});
+
+function renderSide(state) {
+  document.getElementById('robots').innerHTML = Object.values(state.robots||{}).map(r=>
+    `<div class="robot-row${r.robot_id===selectedRobotId ? ' selected':''}" onclick="selectRobot('${r.robot_id}')">${r.robot_id} — <span class="status-${r.status}">${r.status}</span>
+     <br><small>battery ${r.battery_pct}% · task ${r.current_task||'-'} · zone ${r.current_zone||'-'}</small></div>`
+  ).join('') || '<small>waiting for robot agents to connect...</small>';
+
+  document.getElementById('tokens').innerHTML = (state.tokens||[]).map(t=>
+    `<div class="token-row">${t.zone_id} → held by <b>${t.holder_robot_id}</b>
+     <br><small>expires in ${Math.max(0, Math.round(t.expires_at - Date.now()/1000))}s</small></div>`
+  ).join('') || '<small>no zones currently locked</small>';
+
+  document.getElementById('leaders').innerHTML = (state.leaders||[]).map(l=>
+    `<div class="token-row"><span class="leader-active">${l.leader_id}</span> is leader of ${l.zone_group}
+     <br><small>lease renews every 2s — kill this process to test failover</small></div>`
+  ).join('') || '<small>no zone coordinator has registered yet</small>';
+
+  // Backend publishes these under "decisions" (see dashboard/server.py
+  // relay_loop -> latest_state["decisions"]); this used to read
+  // state.assignments, a key the backend never sets, so this panel always
+  // rendered as empty even while real assignments were happening.
+  document.getElementById('assigns').innerHTML = (state.decisions||[]).map(a=>
+    `<div class="assign-row"><b>${a.task_id}</b> → ${a.robot_id || 'UNASSIGNED'} <small>(${a.outcome||''})</small><br><small>${a.reason||''}</small></div>`
+  ).join('') || '<small>no tasks assigned yet</small>';
+}
+
+ws.onmessage = (evt) => {
+  const state = JSON.parse(evt.data);
+  lastState = state;
+  drawMap(state);
+  renderSide(state);
+  renderDetailPanel();
+};
+</script>
+</body>
+</html>
